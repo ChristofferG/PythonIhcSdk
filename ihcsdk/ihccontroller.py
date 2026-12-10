@@ -41,6 +41,11 @@ class IHCController:
         self._newnotifyids = []
         self._project = None
         self._mutex = threading.Lock()
+        # If no changes are received for this many seconds, the notify thread
+        # checks that the controller still knows our session/notifications.
+        # Set to 0 to disable.
+        self.keepaliveinterval = 300
+        self._resync_needed = False
 
     @staticmethod
     def is_ihc_controller(url: str) -> bool:
@@ -64,15 +69,32 @@ class IHCController:
             client.close()
 
     def authenticate(self) -> bool:
-        """Authenticate and enable the registered notifications."""
+        """
+        Authenticate and enable the registered notifications.
+
+        Only return True if both the login and the re-enabling of the
+        notifications succeeded. Never raises.
+        """
         with self._mutex:
             _LOGGER.debug("Authenticating login on ihc controller")
-            if not self.client.authenticate(self._username, self._password):
-                _LOGGER.debug("Authentication failed")
+            try:
+                if not self.client.authenticate(self._username, self._password):
+                    _LOGGER.debug("Authentication failed")
+                    return False
+                _LOGGER.debug("Authentication was successful")
+                if self._ihcevents and not self.client.enable_runtime_notifications(
+                    list(self._ihcevents.keys())
+                ):
+                    # This can happen if the controller accepts logins before
+                    # the project is running (e.g. right after a reboot)
+                    _LOGGER.debug("Enabling notifications after login failed")
+                    return False
+            except Exception:
+                _LOGGER.debug("Exception while authenticating", exc_info=True)
                 return False
-            _LOGGER.debug("Authentication was successful")
-            if self._ihcevents:
-                self.client.enable_runtime_notifications(self._ihcevents.keys())
+            # Any pending ids were enabled above
+            self._newnotifyids = []
+            self._resync_needed = True
             return True
 
     def disconnect(self, timeout: float | None = 60) -> None:
@@ -191,6 +213,11 @@ class IHCController:
                     return False
             if not self._notifyrunning:
                 self._notifyrunning = True
+                if self._notifythread.is_alive() or self._notifythread.ident:
+                    # A thread can only be started once (e.g. after disconnect)
+                    self._notifythread = threading.Thread(
+                        target=self._notify_fn, daemon=True
+                    )
                 self._notifythread.start()
 
             return True
@@ -198,23 +225,93 @@ class IHCController:
     def _notify_fn(self) -> None:
         """Notify thread function."""
         _LOGGER.debug("Starting notify thread")
+        lastactivity = time.monotonic()
         while self._notifyrunning:
+            # Nothing in this loop may escape, otherwise the thread dies and
+            # no more changes are ever received
             try:
+                if self._resync_needed:
+                    self._resync()
+
                 with self._mutex:
                     # Are there are any new ids to be added?
+                    enabled = True
                     if self._newnotifyids:
-                        self.client.enable_runtime_notifications(self._newnotifyids)
-                        self._newnotifyids = []
+                        enabled = self.client.enable_runtime_notifications(
+                            self._newnotifyids
+                        )
+                        if enabled:
+                            self._newnotifyids = []
 
-                changes = self.client.wait_for_resource_value_change_list()
+                changes = (
+                    self.client.wait_for_resource_value_change_list()
+                    if enabled
+                    else False
+                )
                 if changes is False:
+                    _LOGGER.warning("Lost connection to IHC controller, reconnecting")
                     self.re_authenticate(notify=True)
+                    lastactivity = time.monotonic()
                     continue
+                if changes:
+                    lastactivity = time.monotonic()
+                elif (
+                    self.keepaliveinterval
+                    and time.monotonic() - lastactivity > self.keepaliveinterval
+                ):
+                    lastactivity = time.monotonic()
+                    self._keepalive()
                 for ihcid, value in changes:
                     self._dispatch(ihcid, value)
             except Exception:
                 _LOGGER.exception("Exception in notify thread")
+                self._safe_re_authenticate()
+                lastactivity = time.monotonic()
+        _LOGGER.debug("Notify thread stopped")
+
+    def _safe_re_authenticate(self) -> None:
+        """Re-authenticate from the notify thread, never raising."""
+        while self._notifyrunning:
+            try:
                 self.re_authenticate(notify=True)
+            except Exception:
+                _LOGGER.exception("Exception while re-authenticating")
+                time.sleep(self.retryinterval)
+            else:
+                return
+
+    def _keepalive(self) -> None:
+        """
+        Check the session when no changes have been received for a while.
+
+        Re-enabling the notifications fails if the controller has forgotten
+        our session (e.g. after a reboot that we did not notice), and it is
+        harmless if everything is fine.
+        """
+        with self._mutex:
+            ids = list(self._ihcevents.keys())
+            ok = not ids or self.client.enable_runtime_notifications(ids)
+        if not ok:
+            _LOGGER.warning("IHC controller session lost, reconnecting")
+            self.re_authenticate(notify=True)
+
+    def _resync(self) -> None:
+        """
+        Read all registered values after a (re)connect.
+
+        Values may have changed while we were disconnected, or the controller
+        may have been restarted with all outputs off.
+        """
+        self._resync_needed = False
+        ids = list(self._ihcevents.keys())
+        if not ids:
+            return
+        values = self.client.get_runtime_values(ids)
+        if not values:
+            _LOGGER.debug("Could not read values after reconnect")
+            return
+        for ihcid, value in values.items():
+            self._dispatch(ihcid, value)
 
     def _dispatch(self, ihcid: int, value: Any) -> None:
         """Call the callbacks of a resource if its value changed."""

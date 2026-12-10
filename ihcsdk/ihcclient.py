@@ -70,7 +70,9 @@ class IHCSoapClient:
                 "./SOAP-ENV:Body/ns1:authenticate2/ns1:loginWasSuccessful",
                 IHCSoapClient.ihcns,
             )
-            return isok.text == "true"
+            # The controller can answer with an unexpected body while it is
+            # booting, so do not assume the element is there
+            return isok is not None and isok.text == "true"
         return False
 
     def get_state(self) -> str:
